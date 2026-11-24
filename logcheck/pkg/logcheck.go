@@ -147,16 +147,32 @@ func (w warnContextual) AFact() {}
 
 func (w warnContextual) String() string { return string(w) }
 
+// wrapperKind describes how a log call wrapper forwards its key-value pairs.
+type wrapperKind uint8
+
+const (
+	// wrapperVariadic: the pairs are the trailing variadic args, so
+	// args[KVArgIndex:] are the key-value pairs.
+	wrapperVariadic wrapperKind = iota
+	// wrapperSlice: the single arg at KVArgIndex is a []interface{} whose
+	// elements are the key-value pairs.
+	wrapperSlice
+)
+
 // logKVWrapper is a fact exported for functions or methods that forward
-// variadic key-value arguments to a structured logging call (klog.InfoS,
+// key-value arguments to a structured logging call (klog.InfoS,
 // logr.Logger.Info etc.)
 type logKVWrapper struct {
+	Kind       wrapperKind
 	KVArgIndex int
 }
 
 func (w logKVWrapper) AFact() {}
 
 func (w logKVWrapper) String() string {
+	if w.Kind == wrapperSlice {
+		return fmt.Sprintf("logKVWrapper slice at index %d", w.KVArgIndex)
+	}
 	return fmt.Sprintf("logKVWrapper at index %d", w.KVArgIndex)
 }
 
@@ -400,7 +416,7 @@ func checkForWrapperCall(fexpr *ast.CallExpr, pass *analysis.Pass, c *Config) {
 	}
 
 	args := fexpr.Args
-	if fact.KVArgIndex > len(args) {
+	if fact.KVArgIndex >= len(args) {
 		return
 	}
 
@@ -408,7 +424,16 @@ func checkForWrapperCall(fexpr *ast.CallExpr, pass *analysis.Pass, c *Config) {
 		return
 	}
 
-	kvCheck(args[fact.KVArgIndex:], fexpr.Fun, pass, obj.Name(), keyCheckEnabled, parametersCheckEnabled, valueCheckEnabled, nilStringerCheckEnabled)
+	switch fact.Kind {
+	case wrapperVariadic:
+		kvCheck(args[fact.KVArgIndex:], fexpr.Fun, pass, obj.Name(), keyCheckEnabled, parametersCheckEnabled, valueCheckEnabled, nilStringerCheckEnabled)
+	case wrapperSlice:
+		lit, ok := args[fact.KVArgIndex].(*ast.CompositeLit)
+		if !ok {
+			return
+		}
+		kvCheck(lit.Elts, fexpr.Fun, pass, obj.Name(), keyCheckEnabled, parametersCheckEnabled, valueCheckEnabled, nilStringerCheckEnabled)
+	}
 }
 
 // isKlogVerbose returns true if the type of the expression is klog.Verbose (=
@@ -1207,8 +1232,10 @@ func checkForComments(object types.Object, doc *ast.CommentGroup, pass *analysis
 		if !found {
 			continue
 		}
-		// //logcheck:wrapper is handled by the detectMarkedWrappers pre-pass.
-		if strings.TrimSpace(text) == wrapperKeyword {
+		// //logcheck:wrapper and //logcheck:wrapper(N) are handled by the
+		// detectMarkedWrappers pre-pass.
+		trimmed := strings.TrimSpace(text)
+		if trimmed == wrapperKeyword || strings.HasPrefix(trimmed, wrapperKeyword+"(") {
 			continue
 		}
 		text, found = strings.CutPrefix(text, contextKeyword)
@@ -1241,6 +1268,17 @@ func unwrapAlias(t types.Type) types.Type {
 	}
 }
 
+// isEmptyInterfaceSlice reports whether t is a []interface{} (a slice whose
+// element type is the empty interface).
+func isEmptyInterfaceSlice(t types.Type) bool {
+	slice, ok := unwrapAlias(t).(*types.Slice)
+	if !ok {
+		return false
+	}
+	iface, ok := unwrapAlias(slice.Elem()).(*types.Interface)
+	return ok && iface.Empty()
+}
+
 // findVariadicKVParam checks whether a function signature has a variadic
 // last parameter of type interface{} (the element type, not the slice).
 // It returns the parameter index if so, or -1 otherwise.
@@ -1252,14 +1290,8 @@ func findVariadicKVParam(sig *types.Signature) int {
 	if params.Len() == 0 {
 		return -1
 	}
-	last := params.At(params.Len() - 1)
 	// The variadic parameter's type is a slice; check the element type.
-	slice, ok := unwrapAlias(last.Type()).(*types.Slice)
-	if !ok {
-		return -1
-	}
-	iface, ok := unwrapAlias(slice.Elem()).(*types.Interface)
-	if !ok || !iface.Empty() {
+	if !isEmptyInterfaceSlice(params.At(params.Len() - 1).Type()) {
 		return -1
 	}
 	return params.Len() - 1
@@ -1286,7 +1318,12 @@ func detectMarkedWrappers(pass *analysis.Pass) {
 		ast.Inspect(file, func(n ast.Node) bool {
 			switch n := n.(type) {
 			case *ast.FuncDecl:
-				if n.Doc == nil || !hasLogcheckMarker(n.Doc, wrapperKeyword) {
+				found, idx, malformed, raw := parseWrapperMarker(n.Doc)
+				if malformed {
+					reportMalformedWrapper(pass, n.Pos(), raw)
+					return true
+				}
+				if !found {
 					return true
 				}
 				obj := pass.TypesInfo.ObjectOf(n.Name)
@@ -1297,12 +1334,16 @@ func detectMarkedWrappers(pass *analysis.Pass) {
 				if sig == nil {
 					return true
 				}
-				exportWrapperFact(pass, obj, sig, n.Pos(), n.Name.Name)
+				exportWrapperFact(pass, obj, sig, idx, n.Pos(), n.Name.Name)
 			case *ast.GenDecl:
 				if n.Tok != token.VAR {
 					return true
 				}
-				hasMarker := n.Doc != nil && hasLogcheckMarker(n.Doc, wrapperKeyword)
+				hasMarker, markerIdx, malformed, raw := parseWrapperMarker(n.Doc)
+				if malformed {
+					reportMalformedWrapper(pass, n.Pos(), raw)
+					return true
+				}
 				for _, spec := range n.Specs {
 					vs, ok := spec.(*ast.ValueSpec)
 					if !ok {
@@ -1319,7 +1360,7 @@ func detectMarkedWrappers(pass *analysis.Pass) {
 							if sig == nil {
 								continue
 							}
-							exportWrapperFact(pass, obj, sig, n.Pos(), name.Name)
+							exportWrapperFact(pass, obj, sig, markerIdx, n.Pos(), name.Name)
 						} else if i < len(vs.Values) {
 							// No marker: auto-detect if the initializer
 							// is a known klog/logr structured log function.
@@ -1375,7 +1416,7 @@ func detectLogFuncAlias(pass *analysis.Pass, obj types.Object, init ast.Expr) {
 	if kvArgIndex < 0 {
 		return
 	}
-	fact := logKVWrapper{KVArgIndex: kvArgIndex}
+	fact := logKVWrapper{Kind: wrapperVariadic, KVArgIndex: kvArgIndex}
 	pass.ExportObjectFact(obj, &fact)
 }
 
@@ -1395,7 +1436,47 @@ func sigFromObject(obj types.Object) *types.Signature {
 
 // exportWrapperFact validates the signature and exports a logKVWrapper fact
 // for the given object.
-func exportWrapperFact(pass *analysis.Pass, obj types.Object, sig *types.Signature, pos token.Pos, name string) {
+func exportWrapperFact(pass *analysis.Pass, obj types.Object, sig *types.Signature, idx int, pos token.Pos, name string) {
+	if idx >= 0 {
+		// //logcheck:wrapper(N): the key-value pairs are the elements of a
+		// []interface{} parameter at (zero-based) position N.
+		params := sig.Params()
+		switch {
+		case idx >= params.Len():
+			var detail string
+			if params.Len() == 0 {
+				detail = "the function has no parameters"
+			} else {
+				detail = fmt.Sprintf("the function has %d parameter(s), so valid indices are 0 to %d", params.Len(), params.Len()-1)
+			}
+			pass.Report(analysis.Diagnostic{
+				Pos:     pos,
+				Message: fmt.Sprintf("%s is marked as //logcheck:wrapper(%d) but the index is out of range: %s", name, idx, detail),
+			})
+			return
+		case sig.Variadic() && idx == params.Len()-1:
+			pass.Report(analysis.Diagnostic{
+				Pos:     pos,
+				Message: fmt.Sprintf("%s is marked as //logcheck:wrapper(%d) but parameter %d is variadic; use //logcheck:wrapper (without an index) for variadic wrappers", name, idx, idx),
+			})
+			return
+		case !isEmptyInterfaceSlice(params.At(idx).Type()):
+			param := params.At(idx)
+			pname := param.Name()
+			if pname == "" {
+				pname = "<unnamed>"
+			}
+			pass.Report(analysis.Diagnostic{
+				Pos:     pos,
+				Message: fmt.Sprintf("%s is marked as //logcheck:wrapper(%d) but parameter %d (%s) has type %s, not []interface{}", name, idx, idx, pname, param.Type()),
+			})
+			return
+		}
+		fact := logKVWrapper{Kind: wrapperSlice, KVArgIndex: idx}
+		pass.ExportObjectFact(obj, &fact)
+		return
+	}
+
 	kvArgIndex := findVariadicKVParam(sig)
 	if kvArgIndex < 0 {
 		pass.Report(analysis.Diagnostic{
@@ -1404,22 +1485,47 @@ func exportWrapperFact(pass *analysis.Pass, obj types.Object, sig *types.Signatu
 		})
 		return
 	}
-	fact := logKVWrapper{KVArgIndex: kvArgIndex}
+	fact := logKVWrapper{Kind: wrapperVariadic, KVArgIndex: kvArgIndex}
 	pass.ExportObjectFact(obj, &fact)
 }
 
-func hasLogcheckMarker(doc *ast.CommentGroup, keyword string) bool {
+// parseWrapperMarker inspects doc for a //logcheck:wrapper marker.
+// please see: https://github.com/kubernetes-sigs/logtools/pull/37#discussion_r4105151846
+func parseWrapperMarker(doc *ast.CommentGroup) (found bool, idx int, malformed bool, raw string) {
+	if doc == nil {
+		return false, -1, false, ""
+	}
 	for _, comment := range doc.List {
-		text := comment.Text
-		text, found := strings.CutPrefix(text, logcheckPrefix)
-		if !found {
+		text, ok := strings.CutPrefix(comment.Text, logcheckPrefix)
+		if !ok {
 			continue
 		}
-		if strings.TrimSpace(text) == keyword {
-			return true
+		text = strings.TrimSpace(text)
+		if text == wrapperKeyword {
+			return true, -1, false, ""
 		}
+		rest, ok := strings.CutPrefix(text, wrapperKeyword+"(")
+		if !ok {
+			continue
+		}
+		// We have //logcheck:wrapper(...): the argument must be a
+		// non-negative integer parameter index.
+		if inner, ok := strings.CutSuffix(rest, ")"); ok {
+			if v, err := strconv.Atoi(strings.TrimSpace(inner)); err == nil && v >= 0 {
+				return true, v, false, ""
+			}
+		}
+		return false, -1, true, strings.TrimSpace(comment.Text)
 	}
-	return false
+	return false, -1, false, ""
+}
+
+// reportMalformedWrapper reports a diagnostic for a //logcheck:wrapper(...)
+func reportMalformedWrapper(pass *analysis.Pass, pos token.Pos, raw string) {
+	pass.Report(analysis.Diagnostic{
+		Pos:     pos,
+		Message: fmt.Sprintf("malformed marker %q: expected //logcheck:wrapper(<index>) with a non-negative, zero-based integer parameter index", raw),
+	})
 }
 
 const (
