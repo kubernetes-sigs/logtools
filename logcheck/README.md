@@ -72,6 +72,16 @@ to mention what should be used instead, for example like this:
     
     func FooWithContext(ctx context.Context) { .... }
 
+The comment also works for methods in interfaces and for variables and struct fields.
+Any use of such a variable or field gets reported:
+
+    type Config struct {
+        //logcheck:context // HandlerWithContext should be used instead of Handler in code which supports contextual logging.
+        Handler func(err error)
+
+        HandlerWithContext func(ctx context.Context, err error)
+    }
+
 ## parameters (enabled by default)
 
 This ensures that if certain logging functions are allowed and are used, those

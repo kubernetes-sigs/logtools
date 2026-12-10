@@ -168,6 +168,9 @@ func run(pass *analysis.Pass, c *Config) (interface{}, error) {
 	detectMarkedWrappers(pass)
 
 	for _, file := range pass.Files {
+		// Doc comments where the respective keyword has an effect.
+		contextDocs := map[*ast.CommentGroup]bool{}
+		wrapperDocs := map[*ast.CommentGroup]bool{}
 		// ancestors tracks the current path from the file down to the node
 		// that is currently visited. It is needed by checkForMissingLogger to
 		// find the innermost enclosing function body of a call expression.
@@ -193,10 +196,52 @@ func run(pass *analysis.Pass, c *Config) (interface{}, error) {
 				checkForContextAndLogger(n, n.Params, pass, c)
 			case *ast.IfStmt:
 				checkForIfEnabled(n, pass, c)
+			case *ast.GenDecl:
+				if n.Tok == token.VAR && n.Doc != nil {
+					wrapperDocs[n.Doc] = true
+				}
+				if n.Tok == token.VAR {
+					for _, spec := range n.Specs {
+						vs := spec.(*ast.ValueSpec)
+						// In a single-spec declaration the doc comment belongs to the GenDecl.
+						doc := vs.Doc
+						if doc == nil && !n.Lparen.IsValid() {
+							doc = n.Doc
+						}
+						if doc == nil {
+							continue
+						}
+						contextDocs[doc] = true
+						for _, name := range vs.Names {
+							checkForComments(pass.TypesInfo.ObjectOf(name), doc, pass)
+						}
+					}
+				}
+			case *ast.StructType:
+				for _, field := range n.Fields.List {
+					// Embedded fields have no name to attach the marker to.
+					if field.Doc == nil || len(field.Names) == 0 {
+						continue
+					}
+					contextDocs[field.Doc] = true
+					for _, name := range field.Names {
+						checkForComments(pass.TypesInfo.ObjectOf(name), field.Doc, pass)
+					}
+				}
+			case *ast.Ident:
+				checkForContextualVar(n, pass, c)
 			case *ast.FuncDecl:
+				contextDocs[n.Doc] = true
+				wrapperDocs[n.Doc] = true
 				checkForComments(pass.TypesInfo.ObjectOf(n.Name), n.Doc, pass)
 			case *ast.InterfaceType:
 				for _, method := range n.Methods.List {
+					// Embedded interfaces have no name to attach the marker to.
+					if method.Doc == nil || len(method.Names) == 0 {
+						continue
+					}
+					contextDocs[method.Doc] = true
+					wrapperDocs[method.Doc] = true
 					for _, name := range method.Names {
 						checkForComments(pass.TypesInfo.ObjectOf(name), method.Doc, pass)
 					}
@@ -205,8 +250,55 @@ func run(pass *analysis.Pass, c *Config) (interface{}, error) {
 
 			return true
 		})
+
+		for _, group := range file.Comments {
+			for _, comment := range group.List {
+				text, found := strings.CutPrefix(comment.Text, logcheckPrefix)
+				if !found {
+					continue
+				}
+				var valid bool
+				switch {
+				case strings.TrimSpace(text) == wrapperKeyword:
+					valid = wrapperDocs[group]
+				case strings.HasPrefix(text, contextKeyword):
+					valid = contextDocs[group]
+				default:
+					// Unknown keywords are reported by checkForComments
+					// where that runs.
+					valid = contextDocs[group]
+				}
+				if !valid {
+					pass.Report(analysis.Diagnostic{
+						Pos:     comment.Pos(),
+						Message: "logcheck comment has no effect here: //logcheck:context is only supported in the doc comment of a function, method, interface method, variable or struct field, //logcheck:wrapper in the doc comment of a function, method, interface method or variable",
+					})
+				}
+			}
+		}
 	}
 	return nil, nil
+}
+
+// checkForContextualVar reports any use (call, assignment, composite literal
+// key, ...) of a variable or struct field which is marked with
+// //logcheck:context.
+func checkForContextualVar(ident *ast.Ident, pass *analysis.Pass, c *Config) {
+	v, ok := pass.TypesInfo.Uses[ident].(*types.Var)
+	if !ok {
+		return
+	}
+	filename := pass.Pkg.Path() + "/" + path.Base(pass.Fset.Position(ident.Pos()).Filename)
+	if !c.isEnabled(contextualCheck, filename) {
+		return
+	}
+	var why warnContextual
+	if pass.ImportObjectFact(v, &why) {
+		pass.Report(analysis.Diagnostic{
+			Pos:     ident.Pos(),
+			Message: string(why),
+		})
+	}
 }
 
 // checkForFunctionExpr checks for unstructured logging function, prints error if found any.
@@ -221,7 +313,8 @@ func checkForFunctionExpr(fexpr *ast.CallExpr, pass *analysis.Pass, c *Config) {
 		if ident, ok := fun.(*ast.Ident); ok {
 			object := pass.TypesInfo.ObjectOf(ident)
 			var why warnContextual
-			if pass.ImportObjectFact(object, &why) {
+			// Variables and fields are handled by checkForContextualVar.
+			if _, isVar := object.(*types.Var); !isVar && pass.ImportObjectFact(object, &why) {
 				pass.Report(analysis.Diagnostic{
 					Pos:     fun.Pos(),
 					Message: string(why),
@@ -247,7 +340,7 @@ func checkForFunctionExpr(fexpr *ast.CallExpr, pass *analysis.Pass, c *Config) {
 		if contextualCheckEnabled {
 			object := pass.TypesInfo.ObjectOf(selExpr.Sel)
 			var why warnContextual
-			if pass.ImportObjectFact(object, &why) {
+			if _, isVar := object.(*types.Var); !isVar && pass.ImportObjectFact(object, &why) {
 				pass.Report(analysis.Diagnostic{
 					Pos:     selExpr.Sel.Pos(),
 					Message: string(why),
@@ -1267,7 +1360,8 @@ func findVariadicKVParam(sig *types.Signature) int {
 
 /*
 	 detectMarkedWrappers scans all function and variable declarations for
-	 //logcheck:wrapper comments and exports logKVWrapper facts for them.
+	 //logcheck:wrapper comments (also on interface methods) and exports
+	 logKVWrapper facts for them.
 	 It also auto-detects variable aliases of known klog/logr structured
 	 logging functions without requiring a marker.
 
@@ -1298,6 +1392,23 @@ func detectMarkedWrappers(pass *analysis.Pass) {
 					return true
 				}
 				exportWrapperFact(pass, obj, sig, n.Pos(), n.Name.Name)
+			case *ast.InterfaceType:
+				for _, method := range n.Methods.List {
+					if method.Doc == nil || !hasLogcheckMarker(method.Doc, wrapperKeyword) {
+						continue
+					}
+					for _, name := range method.Names {
+						obj := pass.TypesInfo.ObjectOf(name)
+						if obj == nil {
+							continue
+						}
+						sig := sigFromObject(obj)
+						if sig == nil {
+							continue
+						}
+						exportWrapperFact(pass, obj, sig, name.Pos(), name.Name)
+					}
+				}
 			case *ast.GenDecl:
 				if n.Tok != token.VAR {
 					return true
