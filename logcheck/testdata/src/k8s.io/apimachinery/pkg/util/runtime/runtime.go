@@ -49,3 +49,28 @@ func foo(ctx context.Context, err error) {
 	h.HandleError(err) // want "Use HandleErrorWithContext instead in code which supports contextual logging."
 	h.HandleErrorWithContext(ctx, err)
 }
+
+//logcheck:context // want "logcheck comment has no effect here"
+var unsupportedTarget = 1
+
+func unsupportedInBody() {
+	//logcheck:context // want "logcheck comment has no effect here"
+	_ = unsupportedTarget
+}
+
+//logcheck:context // want "logcheck comment has no effect here"
+type unsupportedType struct{}
+
+type EmbeddedContext interface {
+	//logcheck:context // want "logcheck comment has no effect here"
+	Handler
+}
+
+type EmbeddedWrapper interface {
+	//logcheck:wrapper // want "logcheck comment has no effect here"
+	Handler
+}
+
+func viaEmbedded(i EmbeddedContext) {
+	i.HandleError(nil) // want "Use HandleErrorWithContext instead in code which supports contextual logging."
+}

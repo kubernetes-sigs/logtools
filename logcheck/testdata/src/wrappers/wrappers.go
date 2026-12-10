@@ -173,3 +173,11 @@ func callSites() {
 	// Function variable wrapper, correct args (should NOT flag)
 	logViaFuncVar("msg", "key", "value")
 }
+
+/* want "logcheck comment has no effect here" */ //logcheck:wrapper
+type unsupportedWrapperType struct{}
+
+func unsupportedWrapperInBody() {
+	/* want "logcheck comment has no effect here" */ //logcheck:wrapper
+	_ = 1
+}

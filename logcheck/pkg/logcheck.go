@@ -168,6 +168,9 @@ func run(pass *analysis.Pass, c *Config) (interface{}, error) {
 	detectMarkedWrappers(pass)
 
 	for _, file := range pass.Files {
+		// Doc comments where the respective keyword has an effect.
+		contextDocs := map[*ast.CommentGroup]bool{}
+		wrapperDocs := map[*ast.CommentGroup]bool{}
 		// ancestors tracks the current path from the file down to the node
 		// that is currently visited. It is needed by checkForMissingLogger to
 		// find the innermost enclosing function body of a call expression.
@@ -193,10 +196,22 @@ func run(pass *analysis.Pass, c *Config) (interface{}, error) {
 				checkForContextAndLogger(n, n.Params, pass, c)
 			case *ast.IfStmt:
 				checkForIfEnabled(n, pass, c)
+			case *ast.GenDecl:
+				if n.Tok == token.VAR && n.Doc != nil {
+					wrapperDocs[n.Doc] = true
+				}
 			case *ast.FuncDecl:
+				contextDocs[n.Doc] = true
+				wrapperDocs[n.Doc] = true
 				checkForComments(pass.TypesInfo.ObjectOf(n.Name), n.Doc, pass)
 			case *ast.InterfaceType:
 				for _, method := range n.Methods.List {
+					// Embedded interfaces have no name to attach the marker to.
+					if method.Doc == nil || len(method.Names) == 0 {
+						continue
+					}
+					contextDocs[method.Doc] = true
+					wrapperDocs[method.Doc] = true
 					for _, name := range method.Names {
 						checkForComments(pass.TypesInfo.ObjectOf(name), method.Doc, pass)
 					}
@@ -205,6 +220,32 @@ func run(pass *analysis.Pass, c *Config) (interface{}, error) {
 
 			return true
 		})
+
+		for _, group := range file.Comments {
+			for _, comment := range group.List {
+				text, found := strings.CutPrefix(comment.Text, logcheckPrefix)
+				if !found {
+					continue
+				}
+				var valid bool
+				switch {
+				case strings.TrimSpace(text) == wrapperKeyword:
+					valid = wrapperDocs[group]
+				case strings.HasPrefix(text, contextKeyword):
+					valid = contextDocs[group]
+				default:
+					// Unknown keywords are reported by checkForComments
+					// where that runs.
+					valid = contextDocs[group]
+				}
+				if !valid {
+					pass.Report(analysis.Diagnostic{
+						Pos:     comment.Pos(),
+						Message: "logcheck comment has no effect here: //logcheck:context is only supported in the doc comment of a function, method or interface method, //logcheck:wrapper in the doc comment of a function, method, interface method or variable",
+					})
+				}
+			}
+		}
 	}
 	return nil, nil
 }
