@@ -42,7 +42,37 @@ type Handler interface {
 	HandleErrorWithContext(ctx context.Context, err error)
 }
 
+type Config struct {
+	//logcheck:context // Use HandlerWithContext instead in code which supports contextual logging.
+	Handler func(err error) // want Handler:"Use HandlerWithContext instead in code which supports contextual logging."
+
+	HandlerWithContext func(ctx context.Context, err error)
+
+	//logcheck:context // Use HandlerWithContext instead in code which supports contextual logging.
+	Iface Handler // want Iface:"Use HandlerWithContext instead in code which supports contextual logging."
+}
+
+//logcheck:context // Use GlobalHandlerWithContext instead in code which supports contextual logging.
+var GlobalHandler func(err error) // want GlobalHandler:"Use GlobalHandlerWithContext instead in code which supports contextual logging."
+
+var (
+	// Plain has no marker.
+	Plain func()
+
+	//logcheck:context
+	Grouped func() // want Grouped:"Grouped should not be used in code which supports contextual logging."
+)
+
 func foo(ctx context.Context, err error) {
+	var cfg Config
+	cfg.Handler(err)         // want "Use HandlerWithContext instead in code which supports contextual logging."
+	cfg.Handler = nil        // want "Use HandlerWithContext instead in code which supports contextual logging."
+	_ = Config{Handler: nil} // want "Use HandlerWithContext instead in code which supports contextual logging."
+	cfg.HandlerWithContext(ctx, err)
+	GlobalHandler(err) // want "Use GlobalHandlerWithContext instead in code which supports contextual logging."
+	Plain()
+	Grouped() // want "Grouped should not be used in code which supports contextual logging."
+
 	HandleError(nil) // want "Use HandleErrorWithContext instead in code which supports contextual logging."
 	HandleErrorWithContext(ctx, err)
 	var h Handler
@@ -50,16 +80,21 @@ func foo(ctx context.Context, err error) {
 	h.HandleErrorWithContext(ctx, err)
 }
 
-//logcheck:context // want "logcheck comment has no effect here"
-var unsupportedTarget = 1
+//logcheck:context // Avoid in code which supports contextual logging.
+var unsupportedTarget = 1 // want unsupportedTarget:"Avoid in code which supports contextual logging."
 
 func unsupportedInBody() {
 	//logcheck:context // want "logcheck comment has no effect here"
-	_ = unsupportedTarget
+	_ = unsupportedTarget // want "Avoid in code which supports contextual logging."
 }
 
 //logcheck:context // want "logcheck comment has no effect here"
 type unsupportedType struct{}
+
+type Embedder struct {
+	//logcheck:context // want "logcheck comment has no effect here"
+	Handler
+}
 
 type EmbeddedContext interface {
 	//logcheck:context // want "logcheck comment has no effect here"
@@ -71,6 +106,7 @@ type EmbeddedWrapper interface {
 	Handler
 }
 
-func viaEmbedded(i EmbeddedContext) {
+func viaEmbedded(e Embedder, i EmbeddedContext) {
+	e.HandleError(nil) // want "Use HandleErrorWithContext instead in code which supports contextual logging."
 	i.HandleError(nil) // want "Use HandleErrorWithContext instead in code which supports contextual logging."
 }

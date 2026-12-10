@@ -200,6 +200,36 @@ func run(pass *analysis.Pass, c *Config) (interface{}, error) {
 				if n.Tok == token.VAR && n.Doc != nil {
 					wrapperDocs[n.Doc] = true
 				}
+				if n.Tok == token.VAR {
+					for _, spec := range n.Specs {
+						vs := spec.(*ast.ValueSpec)
+						// In a single-spec declaration the doc comment belongs to the GenDecl.
+						doc := vs.Doc
+						if doc == nil && !n.Lparen.IsValid() {
+							doc = n.Doc
+						}
+						if doc == nil {
+							continue
+						}
+						contextDocs[doc] = true
+						for _, name := range vs.Names {
+							checkForComments(pass.TypesInfo.ObjectOf(name), doc, pass)
+						}
+					}
+				}
+			case *ast.StructType:
+				for _, field := range n.Fields.List {
+					// Embedded fields have no name to attach the marker to.
+					if field.Doc == nil || len(field.Names) == 0 {
+						continue
+					}
+					contextDocs[field.Doc] = true
+					for _, name := range field.Names {
+						checkForComments(pass.TypesInfo.ObjectOf(name), field.Doc, pass)
+					}
+				}
+			case *ast.Ident:
+				checkForContextualVar(n, pass, c)
 			case *ast.FuncDecl:
 				contextDocs[n.Doc] = true
 				wrapperDocs[n.Doc] = true
@@ -241,13 +271,34 @@ func run(pass *analysis.Pass, c *Config) (interface{}, error) {
 				if !valid {
 					pass.Report(analysis.Diagnostic{
 						Pos:     comment.Pos(),
-						Message: "logcheck comment has no effect here: //logcheck:context is only supported in the doc comment of a function, method or interface method, //logcheck:wrapper in the doc comment of a function, method, interface method or variable",
+						Message: "logcheck comment has no effect here: //logcheck:context is only supported in the doc comment of a function, method, interface method, variable or struct field, //logcheck:wrapper in the doc comment of a function, method, interface method or variable",
 					})
 				}
 			}
 		}
 	}
 	return nil, nil
+}
+
+// checkForContextualVar reports any use (call, assignment, composite literal
+// key, ...) of a variable or struct field which is marked with
+// //logcheck:context.
+func checkForContextualVar(ident *ast.Ident, pass *analysis.Pass, c *Config) {
+	v, ok := pass.TypesInfo.Uses[ident].(*types.Var)
+	if !ok {
+		return
+	}
+	filename := pass.Pkg.Path() + "/" + path.Base(pass.Fset.Position(ident.Pos()).Filename)
+	if !c.isEnabled(contextualCheck, filename) {
+		return
+	}
+	var why warnContextual
+	if pass.ImportObjectFact(v, &why) {
+		pass.Report(analysis.Diagnostic{
+			Pos:     ident.Pos(),
+			Message: string(why),
+		})
+	}
 }
 
 // checkForFunctionExpr checks for unstructured logging function, prints error if found any.
@@ -262,7 +313,8 @@ func checkForFunctionExpr(fexpr *ast.CallExpr, pass *analysis.Pass, c *Config) {
 		if ident, ok := fun.(*ast.Ident); ok {
 			object := pass.TypesInfo.ObjectOf(ident)
 			var why warnContextual
-			if pass.ImportObjectFact(object, &why) {
+			// Variables and fields are handled by checkForContextualVar.
+			if _, isVar := object.(*types.Var); !isVar && pass.ImportObjectFact(object, &why) {
 				pass.Report(analysis.Diagnostic{
 					Pos:     fun.Pos(),
 					Message: string(why),
@@ -288,7 +340,7 @@ func checkForFunctionExpr(fexpr *ast.CallExpr, pass *analysis.Pass, c *Config) {
 		if contextualCheckEnabled {
 			object := pass.TypesInfo.ObjectOf(selExpr.Sel)
 			var why warnContextual
-			if pass.ImportObjectFact(object, &why) {
+			if _, isVar := object.(*types.Var); !isVar && pass.ImportObjectFact(object, &why) {
 				pass.Report(analysis.Diagnostic{
 					Pos:     selExpr.Sel.Pos(),
 					Message: string(why),
