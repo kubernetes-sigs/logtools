@@ -74,6 +74,15 @@ func (h *Handler) Log(msg string, kvs ...interface{}) { // want Log:"logKVWrappe
 	klog.InfoS(msg, kvs...)
 }
 
+// Logger demonstrates an interface method wrapper.
+type Logger interface {
+	//logcheck:wrapper
+	LogKV(msg string, kvs ...interface{}) // want LogKV:"logKVWrapper at index 1"
+
+	// Plain is not marked and must not be treated as a wrapper.
+	Plain(msg string, kvs ...interface{})
+}
+
 // notAWrapper is a variadic function without the marker, should NOT be
 // treated as a wrapper.
 func notAWrapper(msg string, args ...interface{}) {
@@ -128,6 +137,12 @@ func callSites() {
 
 	// Chained wrapper, odd args (should flag)
 	chainedWrapper("msg", "key") // want `Additional arguments to chainedWrapper should always be Key Value pairs. Please check if there is any key or value missing.`
+
+	// Interface method wrapper.
+	var l Logger
+	l.LogKV("msg", "key") // want `Additional arguments to LogKV should always be Key Value pairs. Please check if there is any key or value missing.`
+	l.LogKV("msg", "key", "value")
+	l.Plain("msg", "key")
 
 	// Method wrapper, odd args (should flag)
 	h := &Handler{}

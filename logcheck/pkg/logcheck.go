@@ -1267,7 +1267,8 @@ func findVariadicKVParam(sig *types.Signature) int {
 
 /*
 	 detectMarkedWrappers scans all function and variable declarations for
-	 //logcheck:wrapper comments and exports logKVWrapper facts for them.
+	 //logcheck:wrapper comments (also on interface methods) and exports
+	 logKVWrapper facts for them.
 	 It also auto-detects variable aliases of known klog/logr structured
 	 logging functions without requiring a marker.
 
@@ -1298,6 +1299,23 @@ func detectMarkedWrappers(pass *analysis.Pass) {
 					return true
 				}
 				exportWrapperFact(pass, obj, sig, n.Pos(), n.Name.Name)
+			case *ast.InterfaceType:
+				for _, method := range n.Methods.List {
+					if method.Doc == nil || !hasLogcheckMarker(method.Doc, wrapperKeyword) {
+						continue
+					}
+					for _, name := range method.Names {
+						obj := pass.TypesInfo.ObjectOf(name)
+						if obj == nil {
+							continue
+						}
+						sig := sigFromObject(obj)
+						if sig == nil {
+							continue
+						}
+						exportWrapperFact(pass, obj, sig, name.Pos(), name.Name)
+					}
+				}
 			case *ast.GenDecl:
 				if n.Tok != token.VAR {
 					return true
