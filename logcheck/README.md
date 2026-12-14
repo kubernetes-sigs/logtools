@@ -94,6 +94,45 @@ call. Such valid code can use `nolint:logcheck` to disable the warning (when
 invoking logcheck through golangci-lint) or the `parameters` check can be
 disabled for the file.
 
+#### log call wrappers
+
+Projects often wrap the structured logging calls in their own helper so that
+call sites look like `myLog("some message", "key", value)`. Because the
+key/value pairs are forwarded through a variadic parameter, logcheck cannot see
+them at the wrapper's call sites and would normally leave them unchecked. A
+`//logcheck:wrapper` marker tells logcheck to apply the same key/value checks to
+every call site of the wrapper:
+
+    //logcheck:wrapper
+    func myLog(msg string, keysAndValues ...interface{}) {
+        klog.InfoS(msg, keysAndValues...)
+    }
+
+The marker is also valid on a function-typed variable, and variables that are
+initialized directly from a known klog structured logging function (for example
+`var myLog = klog.InfoS`) are detected automatically without a marker.
+
+Some wrappers accept the key/value pairs as an explicit `[]interface{}` slice
+instead of a variadic parameter. For those, use `//logcheck:wrapper(<index>)`,
+where `<index>` is the **zero-based** position of the slice parameter in the
+function signature:
+
+    //logcheck:wrapper(1)
+    func myLog(msg string, keysAndValues []interface{}) {
+        klog.InfoS(msg, keysAndValues...)
+    }
+
+The index must point at a non-variadic `[]interface{}` parameter. An index that
+is out of range, points at a parameter of a different type, or points at the
+variadic parameter is reported as an error, as is a marker whose argument is not
+a non-negative integer (for example `//logcheck:wrapper(foo)`).
+
+Limitation: for the `//logcheck:wrapper(<index>)` form, logcheck can only check
+the key/value pairs when the slice is written as a literal at the call site, for
+example `myLog("msg", []interface{}{"key", value})`. When the slice is built
+elsewhere and passed in as a variable, its contents are opaque to logcheck and
+the call site is not checked.
+
 ## with-helpers (disabled by default)
 
 `logr.Logger.WithName`, `logr.Logger.WithValues` and `logr.NewContext` must not
